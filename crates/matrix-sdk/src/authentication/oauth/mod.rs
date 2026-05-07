@@ -202,6 +202,7 @@ mod auth_code_builder;
 mod cross_process;
 pub mod error;
 mod http_client;
+pub mod persistence;
 #[cfg(feature = "e2e-encryption")]
 pub mod qrcode;
 pub mod registration;
@@ -218,6 +219,7 @@ use self::qrcode::{
 pub use self::{
     auth_code_builder::{OAuthAuthCodeUrlBuilder, OAuthAuthorizationData},
     error::OAuthError,
+    persistence::SerializedAuthorizationData,
 };
 use self::{
     http_client::OAuthHttpClient,
@@ -1075,6 +1077,61 @@ impl OAuth {
         if let Some(data) = self.data() {
             data.authorization_data.lock().await.remove(state);
         }
+    }
+
+    /// Export all in-flight authorization data as a serializable snapshot.
+    ///
+    /// Browser SPAs that perform a full-page redirect for the OAuth
+    /// Authorization Code flow lose the in-memory PKCE verifier. Call
+    /// this method after [`OAuthAuthCodeUrlBuilder::build()`] and
+    /// persist the result (e.g. to `sessionStorage` or IndexedDB).
+    /// After a page reload, reconstruct the [`Client`], call
+    /// [`OAuth::restore_registered_client()`], then
+    /// [`OAuth::restore_authorization_data()`], and finally
+    /// [`OAuth::finish_login()`].
+    ///
+    /// Returns an empty `Vec` when no authorizations are in flight.
+    pub async fn export_authorization_data(&self) -> Vec<SerializedAuthorizationData> {
+        let Some(data) = self.data() else {
+            return Vec::new();
+        };
+
+        data.authorization_data
+            .lock()
+            .await
+            .iter()
+            .map(|(state, val)| SerializedAuthorizationData::from_internal(state.clone(), val))
+            .collect()
+    }
+
+    /// Restore previously exported in-flight authorization data.
+    ///
+    /// This re-populates the internal authorization map so that
+    /// [`OAuth::finish_login()`] can match the callback `state`
+    /// parameter to the correct PKCE verifier and complete the
+    /// token exchange.
+    ///
+    /// Must be called after [`OAuth::restore_registered_client()`]
+    /// (so that `OAuthAuthData` exists) and before
+    /// [`OAuth::finish_login()`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OAuthError::NotAuthenticated`] if
+    /// `restore_registered_client` has not been called.
+    pub async fn restore_authorization_data(
+        &self,
+        items: Vec<SerializedAuthorizationData>,
+    ) -> Result<(), OAuthError> {
+        let data = self.data().ok_or(OAuthError::NotAuthenticated)?;
+        let mut map = data.authorization_data.lock().await;
+
+        for item in items {
+            let (state, validation_data) = item.into_internal();
+            map.insert(state, validation_data);
+        }
+
+        Ok(())
     }
 
     /// Request codes from the authorization server for logging in with another

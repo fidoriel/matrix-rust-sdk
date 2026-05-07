@@ -823,3 +823,76 @@ async fn test_client_registration_data() {
     oauth.use_registration_data(&server_metadata, Some(&client_metadata.into())).await.unwrap();
     assert_eq!(oauth.client_id().map(|id| id.as_str()), Some("test_client_id"));
 }
+
+#[async_test]
+async fn test_export_restore_authorization_data_round_trip() -> anyhow::Result<()> {
+    // Given a client that has started (but not finished) an OAuth login.
+    let (oauth, server, redirect_uri, registration_data) = mock_environment().await.unwrap();
+
+    let authorization_data = oauth
+        .login(
+            redirect_uri.clone(),
+            Some(owned_device_id!("ABCDEFG")),
+            Some(registration_data),
+            None,
+        )
+        .build()
+        .await
+        .unwrap();
+
+    let client_id = oauth.client_id().unwrap().clone();
+
+    // When exporting the in-flight authorization data.
+    let exported = oauth.export_authorization_data().await;
+    assert_eq!(exported.len(), 1, "expected exactly one in-flight authorization");
+
+    let snap = &exported[0];
+    assert_eq!(snap.state.secret(), authorization_data.state.secret());
+    assert_eq!(snap.device_id, "ABCDEFG");
+
+    // Verify JSON round-trip.
+    let json = serde_json::to_string(&exported).unwrap();
+    let deserialized: Vec<super::persistence::SerializedAuthorizationData> =
+        serde_json::from_str(&json).unwrap();
+    assert_eq!(deserialized.len(), 1);
+    assert_eq!(deserialized[0].state.secret(), snap.state.secret());
+    assert_eq!(deserialized[0].pkce_verifier_secret, snap.pkce_verifier_secret);
+    assert_eq!(deserialized[0].device_id, snap.device_id);
+
+    // Simulate a page reload: build a new client, restore client registration,
+    // then restore the exported authorization data.
+    let client2 = server.client_builder().unlogged().build().await;
+    let oauth2 = client2.oauth();
+    oauth2.restore_registered_client(client_id);
+
+    oauth2.restore_authorization_data(deserialized).await.unwrap();
+
+    // Finish the login on the new client using the original state token.
+    let mut callback_uri = redirect_uri;
+    callback_uri.set_query(Some(&format!("code=42&state={}", authorization_data.state.secret())));
+
+    oauth2.finish_login(callback_uri.into()).await?;
+
+    Ok(())
+}
+
+#[async_test]
+async fn test_export_authorization_data_empty_when_no_auth_data() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().unlogged().build().await;
+    let oauth = client.oauth();
+
+    // No restore_registered_client called, so no OAuthAuthData exists.
+    let exported = oauth.export_authorization_data().await;
+    assert!(exported.is_empty());
+}
+
+#[async_test]
+async fn test_restore_authorization_data_fails_without_registered_client() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().unlogged().build().await;
+    let oauth = client.oauth();
+
+    let result = oauth.restore_authorization_data(vec![]).await;
+    assert_matches!(result, Err(OAuthError::NotAuthenticated));
+}
